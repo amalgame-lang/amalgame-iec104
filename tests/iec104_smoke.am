@@ -51,6 +51,8 @@ public class Program {
         Iec104.ServerAddCommand(6001, 50)
         Iec104.ServerAddCommand(6002, 45)
         Iec104.ServerAddCommand(6003, 49)
+        let nan: float = Iec104.ServerGet(6001)
+        Program.Check(nan != nan, "a command point never commanded reads NaN")
 
         let h: int = Iec104.Connect("127.0.0.1", port, 7, 2000)
         let n: int = Iec104.Interrogate(h, 5000)

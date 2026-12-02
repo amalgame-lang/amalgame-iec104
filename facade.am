@@ -947,13 +947,13 @@ public class Iec104 {
             pthread_mutex_lock(&_i4s_mu);
             if (!_i4s_find((uint32_t) ioa) && _i4s_n < I4S_MAX && type >= 45 && type <= 50) {
                 i4s_point_t* p = &_i4s_pts[_i4s_n++]; memset(p, 0, sizeof(*p));
-                p->ioa = (uint32_t) ioa; p->type = (int) type; p->command = 1;
+                p->ioa = (uint32_t) ioa; p->type = (int) type; p->command = 1; p->cmd_value = NAN;   /* never commanded */
             }
             pthread_mutex_unlock(&_i4s_mu);
         }
     }
 
-    // The last value commanded on a command point.
+    // The last value commanded on a command point (NaN : never commanded).
     public static float ServerGet(ioa: int) {
         var v: float = 0.0
         @c { pthread_mutex_lock(&_i4s_mu); i4s_point_t* p = _i4s_find((uint32_t) ioa); if (p) v = p->command ? p->cmd_value : p->value; pthread_mutex_unlock(&_i4s_mu); }

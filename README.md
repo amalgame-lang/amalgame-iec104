@@ -91,7 +91,7 @@ It refuses, as a station does, an unknown address, a wrong type or a wrong commo
 
 ## Tests
 
-- `tests/iec104_smoke.am` : 21 checks, on Linux and Windows 11.
+- `tests/iec104_smoke.am` : 22 checks, on Linux and Windows 11.
 - `tests/interop.sh` : 13 checks against **lib60870** (MZ Automation), through the Python module c104, in both directions. It is used by the tests only, never distributed nor linked. It needs `PY`, a Python with c104.
 
 ## Licence
