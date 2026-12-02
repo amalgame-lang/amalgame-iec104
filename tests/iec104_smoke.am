@@ -1,0 +1,99 @@
+// tests/iec104_smoke.am — the client against the package's own station
+// simulator, over TCP on this machine : runs on Linux, macOS and Windows.
+// Interop with another implementation (lib60870, through c104) is in
+// tests/interop.sh.
+
+namespace Iec104Tests
+
+import Amalgame.Iec104
+import Amalgame.String
+import Amalgame.Console
+
+@c {
+    #include <time.h>
+    #ifdef _WIN32
+    #include <windows.h>
+    #endif
+}
+
+public class Program {
+    public static void Check(bool ok, string what) {
+        if (ok) { Console.WriteLine("[PASS] " + what) }
+        else    { Console.WriteLine("[FAIL] " + what) }
+    }
+
+    public static bool Near(a: float, b: float) {
+        let d: float = a - b
+        return d < 0.001 && d > -0.001
+    }
+
+    public static void Sleep(ms: int) {
+        @c {
+            #ifdef _WIN32
+            Sleep((DWORD) ms);
+            #else
+            struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L}; nanosleep(&ts, 0);
+            #endif
+        }
+    }
+
+    public static void Main(string[] args) {
+        let port: int = 12404
+        Program.Check(Iec104.ServerStart("127.0.0.1", port, 7), "station simulator listens : " + Iec104.ServerLastError())
+        Iec104.ServerSet(1001, 13, 253.125, 0)
+        Iec104.ServerSet(1002, 11, -1234.0, 0)
+        Iec104.ServerSet(1003, 9, 0.5, 0)
+        Iec104.ServerSet(1004, 1, 1.0, 0)
+        Iec104.ServerSet(1005, 3, 2.0, 0)
+        Iec104.ServerSet(1006, 36, 21.5, 0)
+        Iec104.ServerSet(1007, 15, 123456.0, 0)
+        Iec104.ServerSet(1008, 13, 7.0, 128)
+        Iec104.ServerAddCommand(6001, 50)
+        Iec104.ServerAddCommand(6002, 45)
+        Iec104.ServerAddCommand(6003, 49)
+
+        let h: int = Iec104.Connect("127.0.0.1", port, 7, 2000)
+        let n: int = Iec104.Interrogate(h, 5000)
+        Program.Check(Iec104.IsUp(h) && n == 8, "STARTDT, general interrogation : " + String.FromInt(n) + " points " + Iec104.LastError(h))
+        Program.Check(Program.Near(Iec104.Value(h, 1001), 253.125) && Iec104.Type(h, 1001) == 13 && Iec104.Quality(h, 1001) == 0, "float measure (type 13), good quality")
+        Program.Check(Iec104.Value(h, 1002) == -1234.0 && Iec104.Type(h, 1002) == 11, "scaled measure (type 11)")
+        Program.Check(Iec104.Value(h, 1003) > 0.4999 && Iec104.Value(h, 1003) < 0.5001, "normalized measure (type 9)")
+        Program.Check(Iec104.Value(h, 1004) == 1.0 && Iec104.Value(h, 1005) == 2.0, "single point (1) on, double point (3) on")
+        let now: int = Iec104.Time(h, 1007)
+        Program.Check(Program.Near(Iec104.Value(h, 1006), 21.5) && Iec104.Type(h, 1006) == 36 && Iec104.Time(h, 1006) > 1700000000000, "float with a CP56 time tag (36), its time decoded")
+        Program.Check(Iec104.Value(h, 1007) == 123456.0, "integrated total (15)")
+        Program.Check(Iec104.Quality(h, 1008) == 128, "a point the station says invalid (IV)")
+        Program.Check(Iec104.Quality(h, 9999) == -1, "a point never received : -1")
+
+        // Spontaneous changes.
+        Iec104.ServerSet(1001, 13, 260.5, 0)
+        Iec104.ServerSet(1004, 1, 0.0, 0)
+        Program.Sleep(300)
+        Program.Check(Program.Near(Iec104.Value(h, 1001), 260.5) && Iec104.Value(h, 1004) == 0.0 && Iec104.Age(h, 1001) < 1000, "spontaneous changes arrive (COT 3)")
+
+        // Commands.
+        Program.Check(Iec104.Command(h, 6001, 50, 240.5) == 1 && Program.Near(Iec104.ServerGet(6001), 240.5), "float setpoint (50) confirmed, the station holds it : " + Iec104.LastError(h))
+        Program.Check(Iec104.Command(h, 6002, 45, 1.0) == 1 && Iec104.ServerGet(6002) == 1.0, "single command (45) on, confirmed")
+        Program.Check(Iec104.Command(h, 6003, 49, -42.0) == 1 && Iec104.ServerGet(6003) == -42.0, "scaled setpoint (49), confirmed")
+        let c1: int = Iec104.Command(h, 7777, 50, 1.0)
+        let e1: string = Iec104.LastError(h)
+        Program.Check(c1 == -2 && String.Contains(e1, "unknown information object address"), "command to an unknown address : refused, « " + e1 + " »")
+        let c2: int = Iec104.Command(h, 6001, 45, 1.0)
+        let e2: string = Iec104.LastError(h)
+        Program.Check(c2 == -2 && String.Contains(e2, "negative"), "command of the wrong type : refused, « " + e2 + " »")
+        Program.Check(Iec104.Command(h, 6001, 99, 1.0) == -4, "unknown command type : -4")
+        Program.Check(Iec104.ServerCommandCount() == 3, "3 commands executed by the station")
+
+        // Browse.
+        let pts: string = Iec104.Points(h)
+        Program.Check(String.Contains(pts, "\"ioa\":1001,\"type\":13") && String.Contains(pts, "\"ioa\":1008"), "points received, listed : " + String.Substring(pts, 0, 80))
+
+        // A station that does not answer.
+        let d: int = Iec104.Connect("127.0.0.1", 12499, 1, 300)
+        let gi: int = Iec104.Interrogate(d, 600)
+        Program.Check(d >= 0 && !Iec104.IsUp(d) && gi == -1 && Iec104.Command(d, 1, 45, 1.0) == -1, "absent station : a handle, link down, -1, « " + Iec104.LastError(d) + " »")
+        Iec104.Close(d)
+        Iec104.Close(h)
+        Program.Check(Iec104.Command(h, 6001, 50, 1.0) == -4, "closed handle : -4")
+    }
+}

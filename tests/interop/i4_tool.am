@@ -1,0 +1,76 @@
+// tests/interop/i4_tool.am — the package's side of tests/interop.sh.
+//   i4_tool client PORT   the client against a c104 station
+//   i4_tool server PORT   the station simulator, for c104's client ;
+//                         checks the setpoint it wrote
+
+namespace Iec104Interop
+
+import Amalgame.Iec104
+import Amalgame.String
+import Amalgame.Console
+
+@c {
+    #include <time.h>
+}
+
+public class Program {
+    public static void Check(bool ok, string what) {
+        if (ok) { Console.WriteLine("[PASS] " + what) }
+        else    { Console.WriteLine("[FAIL] " + what) }
+    }
+
+    public static bool Near(a: float, b: float) {
+        let d: float = a - b
+        return d < 0.001 && d > -0.001
+    }
+
+    public static void Sleep(ms: int) {
+        @c { struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L}; nanosleep(&ts, 0); }
+    }
+
+    public static void Client(port: int) {
+        let h: int = Iec104.Connect("127.0.0.1", port, 7, 3000)
+        let n: int = Iec104.Interrogate(h, 8000)
+        Program.Check(Iec104.IsUp(h) && n == 4, "STARTDT and general interrogation of the c104 station : " + String.FromInt(n) + " points " + Iec104.LastError(h))
+        Program.Check(Program.Near(Iec104.Value(h, 1001), 253.125) && Iec104.Value(h, 1002) == -1234.0 && Iec104.Value(h, 1004) == 1.0, "float, scaled, single point read")
+        Program.Check(Program.Near(Iec104.Value(h, 1006), 21.5) && Iec104.Type(h, 1006) == 36 && Iec104.Time(h, 1006) > 1700000000000, "time-tagged float (36), its CP56 time decoded")
+        var spont: bool = false
+        for t in 0..60 {
+            if (Program.Near(Iec104.Value(h, 1001), 260.5)) { spont = true }
+            if (spont) { break }
+            Program.Sleep(100)
+        }
+        Program.Check(spont, "a spontaneous change from the c104 station arrives")
+        let c1: int = Iec104.Command(h, 6001, 50, 240.5)
+        let e1: string = Iec104.LastError(h)
+        let c2: int = Iec104.Command(h, 6002, 45, 1.0)
+        Program.Check(c1 == 1 && c2 == 1, "float setpoint and single command, confirmed by the c104 station " + e1)
+        let c3: int = Iec104.Command(h, 7777, 50, 1.0)
+        let e3: string = Iec104.LastError(h)
+        Program.Check(c3 == -2, "a command to an address the c104 station does not have : refused, « " + e3 + " »")
+        Iec104.Close(h)
+    }
+
+    public static void Server(port: int) {
+        Program.Check(Iec104.ServerStart("127.0.0.1", port, 7), "station simulator listens " + Iec104.ServerLastError())
+        Iec104.ServerSet(1001, 13, 253.125, 0)
+        Iec104.ServerSet(1002, 11, -1234.0, 0)
+        Iec104.ServerSet(1004, 1, 1.0, 0)
+        Iec104.ServerSet(1006, 36, 21.5, 0)
+        Iec104.ServerAddCommand(6001, 50)
+        Console.WriteLine("ready")
+        var ok: bool = false
+        for t in 0..150 {
+            if (Iec104.ServerCommandCount() >= 1) { ok = true }
+            if (ok) { break }
+            Program.Sleep(100)
+        }
+        Program.Check(ok && Program.Near(Iec104.ServerGet(6001), 240.5), "the simulator holds the setpoint c104 sent : " + String.FromFloat(Iec104.ServerGet(6001)))
+        Program.Sleep(3000)
+    }
+
+    public static void Main(string[] args) {
+        let port: int = String.ToInt(Args_Get(2))
+        if (Args_Get(1) == "client") { Program.Client(port) } else { Program.Server(port) }
+    }
+}

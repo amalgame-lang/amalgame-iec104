@@ -1,0 +1,969 @@
+// facade.am — public AM API for the amalgame-iec104 package.
+//
+// IEC 60870-5-104 (telecontrol over TCP, port 2404) : a client (the
+// controlling station : a SCADA) that keeps a link to a controlled station
+// (an RTU, a substation, a pumping station's remote), holds the latest
+// value of every point it sends (general interrogation, spontaneous
+// changes, with quality and time tag) and sends commands ; and a server
+// meant as a station simulator for tests and demos. Linux, macOS / BSD,
+// Windows (MinGW-w64). Pure C over BSD sockets / Winsock, no lib60870.
+//
+//   let h: int = Iec104.Connect("192.168.1.50", 2404, 1, 2000)   // common address 1
+//   Iec104.Interrogate(h, 5000)                                // all points, waited for
+//   let f: float = Iec104.Value(h, 4001)                       // latest value of IOA 4001
+//   if (Iec104.Quality(h, 4001) != 0) { ... }                  // invalid, not topical...
+//   Iec104.Command(h, 6001, 50, 240.0)                         // setpoint, float, confirmed
+//
+// The link : APCI I / S / U frames, k 12, w 8 (an S-frame after 8
+// I-frames, or 1 s), t1 15 s, t3 20 s (TESTFR), STARTDT then a general
+// interrogation on each (re)connection. Monitored types 1, 3, 5, 7, 9,
+// 11, 13, 15 and their time-tagged forms 30 to 37 (CP56Time2a, UTC).
+// Commands 45, 46, 48, 49, 50, direct execute.
+//
+// Return codes : >= 0 ok, -1 timeout (no confirmation, link down), -2
+// refused by the station (negative confirmation, unknown address...),
+// -4 bad argument. LastError(h) says why in words.
+
+namespace Amalgame.Iec104
+
+import Amalgame.String
+
+@c {
+    #include <stdio.h>
+    #include <stdint.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <errno.h>
+    #include <pthread.h>
+    #include <time.h>
+
+    /* === Portability layer ======================================
+     * Same shape as amalgame-pollen and amalgame-modbus : every OS-specific call goes
+     * through a _i4_* helper. On Windows, Winsock is resolved at
+     * runtime from ws2_32.dll (amc's [stdlib].libs has no per-OS
+     * form), so the manifest's libs stay the same on every OS. */
+    #ifdef _WIN32
+    #  ifndef _WIN32_WINNT
+    #    define _WIN32_WINNT 0x0600
+    #  endif
+    #  include <winsock2.h>
+    #  include <ws2tcpip.h>
+    #  include <windows.h>
+    static struct {
+        int    (WSAAPI *WSAStartup)(WORD, LPWSADATA);
+        int    (WSAAPI *WSAGetLastError)(void);
+        SOCKET (WSAAPI *socket)(int, int, int);
+        int    (WSAAPI *closesocket)(SOCKET);
+        int    (WSAAPI *setsockopt)(SOCKET, int, int, const char*, int);
+        int    (WSAAPI *getsockopt)(SOCKET, int, int, char*, int*);
+        int    (WSAAPI *bind)(SOCKET, const struct sockaddr*, int);
+        int    (WSAAPI *listen)(SOCKET, int);
+        SOCKET (WSAAPI *accept)(SOCKET, struct sockaddr*, int*);
+        int    (WSAAPI *connect)(SOCKET, const struct sockaddr*, int);
+        int    (WSAAPI *send)(SOCKET, const char*, int, int);
+        int    (WSAAPI *recv)(SOCKET, char*, int, int);
+        int    (WSAAPI *inet_pton)(int, const char*, void*);
+        int    (WSAAPI *WSAPoll)(LPWSAPOLLFD, ULONG, INT);
+        int    (WSAAPI *ioctlsocket)(SOCKET, long, u_long*);
+    } _i4_ws;
+    static void _i4_net_init(void) {
+        static volatile LONG done = 0;
+        if (InterlockedCompareExchange(&done, 1, 0) != 0) return;
+        HMODULE m = LoadLibraryA("ws2_32.dll");
+        if (!m) return;
+        #define _I4_WS(name) *(FARPROC*) &_i4_ws.name = GetProcAddress(m, #name)
+        _I4_WS(WSAStartup); _I4_WS(WSAGetLastError); _I4_WS(socket);
+        _I4_WS(closesocket); _I4_WS(setsockopt); _I4_WS(getsockopt);
+        _I4_WS(bind); _I4_WS(listen); _I4_WS(accept); _I4_WS(connect);
+        _I4_WS(send); _I4_WS(recv); _I4_WS(inet_pton); _I4_WS(WSAPoll);
+        _I4_WS(ioctlsocket);
+        #undef _I4_WS
+        WSADATA wsa;
+        if (_i4_ws.WSAStartup) _i4_ws.WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+    static uint16_t _i4_htons(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
+    static int _i4_socket(void) {
+        _i4_net_init();
+        SOCKET s = _i4_ws.socket(AF_INET, SOCK_STREAM, 0);
+        return s == INVALID_SOCKET ? -1 : (int) s;
+    }
+    static void _i4_close(int fd)    { _i4_ws.closesocket((SOCKET) fd); }
+    static int  _i4_send(int fd, const uint8_t* b, int n) { return _i4_ws.send((SOCKET) fd, (const char*) b, n, 0); }
+    static int  _i4_recv(int fd, uint8_t* b, int n) { return _i4_ws.recv((SOCKET) fd, (char*) b, n, 0); }
+    static int  _i4_poll(int fd, int out, int ms) {
+        WSAPOLLFD p; p.fd = (SOCKET) fd; p.events = out ? POLLWRNORM : POLLRDNORM; p.revents = 0;
+        int r = _i4_ws.WSAPoll(&p, 1, ms);
+        if (r > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) && out) return -1;
+        return r;
+    }
+    static void _i4_nonblock(int fd, int on) { u_long v = on ? 1 : 0; _i4_ws.ioctlsocket((SOCKET) fd, FIONBIO, &v); }
+    static int  _i4_sock_error(int fd) {
+        int e = 0; int len = sizeof(e);
+        if (_i4_ws.getsockopt((SOCKET) fd, SOL_SOCKET, SO_ERROR, (char*) &e, &len) != 0) return -1;
+        return e;
+    }
+    /* Called before any socket exists (address checks) : load Winsock first. */
+    static int  _i4_inet_pton(const char* h, void* dst) {
+        _i4_net_init();
+        return _i4_ws.inet_pton ? _i4_ws.inet_pton(AF_INET, h, dst) : 0;
+    }
+    static int  _i4_bind_listen(int fd, struct sockaddr_in* a) {
+        int one = 1;
+        _i4_ws.setsockopt((SOCKET) fd, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof(one));
+        if (_i4_ws.bind((SOCKET) fd, (struct sockaddr*) a, sizeof(*a)) != 0) return -1;
+        return _i4_ws.listen((SOCKET) fd, 16);
+    }
+    static int  _i4_accept(int fd) { SOCKET c = _i4_ws.accept((SOCKET) fd, NULL, NULL); return c == INVALID_SOCKET ? -1 : (int) c; }
+    static int  _i4_connect_raw(int fd, struct sockaddr_in* a) { return _i4_ws.connect((SOCKET) fd, (struct sockaddr*) a, sizeof(*a)); }
+    static void _i4_nodelay(int fd) { int one = 1; _i4_ws.setsockopt((SOCKET) fd, IPPROTO_TCP, TCP_NODELAY, (const char*) &one, sizeof(one)); }
+    static int64_t _i4_now_ms(void) { return (int64_t) GetTickCount64(); }
+    #else
+    #  include <unistd.h>
+    #  include <fcntl.h>
+    #  include <sys/socket.h>
+    #  include <netinet/in.h>
+    #  include <netinet/tcp.h>
+    #  include <arpa/inet.h>
+    #  include <poll.h>
+    #  include <signal.h>
+    #  include <termios.h>
+    #  ifndef MSG_NOSIGNAL
+    #    define MSG_NOSIGNAL 0     /* macOS / BSD : SO_NOSIGPIPE below */
+    #  endif
+    static uint16_t _i4_htons(uint16_t v) { return htons(v); }
+    static int _i4_socket(void) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+    #  ifdef SO_NOSIGPIPE
+        if (s >= 0) { int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+    #  endif
+        return s;
+    }
+    static void _i4_close(int fd)    { close(fd); }
+    static int  _i4_send(int fd, const uint8_t* b, int n) { return (int) send(fd, b, (size_t) n, MSG_NOSIGNAL); }
+    static int  _i4_recv(int fd, uint8_t* b, int n) { return (int) recv(fd, b, (size_t) n, 0); }
+    static int  _i4_poll(int fd, int out, int ms) {
+        struct pollfd p; p.fd = fd; p.events = out ? POLLOUT : POLLIN; p.revents = 0;
+        int r = poll(&p, 1, ms);
+        if (r > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) && out) return -1;
+        return r;
+    }
+    static void _i4_nonblock(int fd, int on) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+    }
+    static int  _i4_sock_error(int fd) {
+        int e = 0; socklen_t len = sizeof(e);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) != 0) return -1;
+        return e;
+    }
+    static int  _i4_inet_pton(const char* h, void* dst) { return inet_pton(AF_INET, h, dst); }
+    static int  _i4_bind_listen(int fd, struct sockaddr_in* a) {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, (struct sockaddr*) a, sizeof(*a)) != 0) return -1;
+        return listen(fd, 16);
+    }
+    static int  _i4_accept(int fd) { return accept(fd, NULL, NULL); }
+    static int  _i4_connect_raw(int fd, struct sockaddr_in* a) { return connect(fd, (struct sockaddr*) a, sizeof(*a)); }
+    static void _i4_nodelay(int fd) { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+    static int64_t _i4_now_ms(void) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    }
+    #endif
+    #include <gc.h>
+
+    /* IPv4 literal or "localhost". PLCs are addressed by IP. */
+    static int _i4_addr(const char* host, int port, struct sockaddr_in* a) {
+        memset(a, 0, sizeof(*a));
+        a->sin_family = AF_INET;
+        a->sin_port = _i4_htons((uint16_t) port);
+        if (!host || !host[0] || strcmp(host, "localhost") == 0) host = "127.0.0.1";
+        return _i4_inet_pton(host, &a->sin_addr) == 1;
+    }
+
+    /* Connect with a timeout : non-blocking connect, then wait for
+     * writability. A blocking connect to an unreachable PLC would
+     * stall the poll loop for the OS timeout (~20 s or more). */
+    static int _i4_connect(const char* host, int port, int timeout_ms) {
+        struct sockaddr_in a;
+        if (!_i4_addr(host, port, &a)) return -1;
+        int fd = _i4_socket();
+        if (fd < 0) return -1;
+        _i4_nonblock(fd, 1);
+        if (_i4_connect_raw(fd, &a) != 0) {
+            int r = _i4_poll(fd, 1, timeout_ms);
+            if (r <= 0 || _i4_sock_error(fd) != 0) { _i4_close(fd); return -1; }
+        }
+        _i4_nonblock(fd, 0);
+        _i4_nodelay(fd);
+        return fd;
+    }
+
+    static int _i4_send_all(int fd, const uint8_t* b, int n) {
+        int sent = 0;
+        while (sent < n) {
+            int w = _i4_send(fd, b + sent, n - sent);
+            if (w <= 0) return 0;
+            sent += w;
+        }
+        return 1;
+    }
+
+    /* Read exactly n bytes before `deadline` (monotonic ms).
+     * Returns 1 ok, 0 timeout, -1 connection closed or error. */
+    static int _i4_recv_all(int fd, uint8_t* b, int n, int64_t deadline) {
+        int got = 0;
+        while (got < n) {
+            int left = (int) (deadline - _i4_now_ms());
+            if (left <= 0) return 0;
+            int p = _i4_poll(fd, 0, left);
+            if (p == 0) return 0;
+            if (p < 0) return -1;
+            int r = _i4_recv(fd, b + got, n - got);
+            if (r <= 0) return -1;
+            got += r;
+        }
+        return 1;
+    }
+    #include <gc.h>
+    #include <math.h>
+
+    static code_string _i4_text(const char* t) {
+        size_t n = strlen(t);
+        char* out = (char*) GC_MALLOC_ATOMIC(n + 1);
+        memcpy(out, t, n + 1);
+        return (code_string) out;
+    }
+    static void     _i4_put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); }
+    static uint16_t _i4_get16(const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); }
+    static uint32_t _i4_get24(const uint8_t* p) { return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16); }
+    static void     _i4_put24(uint8_t* p, uint32_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); p[2] = (uint8_t) (v >> 16); }
+    static uint32_t _i4_get32(const uint8_t* p) { return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24); }
+    static void     _i4_put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); p[2] = (uint8_t) (v >> 16); p[3] = (uint8_t) (v >> 24); }
+    static void _i4_sleep_ms(int ms) {
+    #ifdef _WIN32
+        Sleep((DWORD) ms);
+    #else
+        struct timespec ts; ts.tv_sec = ms / 1000; ts.tv_nsec = (long) (ms % 1000) * 1000000L;
+        while (nanosleep(&ts, &ts) != 0) {}
+    #endif
+    }
+    static int64_t _i4_wall_ms(void) {
+    #ifdef _WIN32
+        FILETIME ft; GetSystemTimeAsFileTime(&ft);
+        uint64_t t = ((uint64_t) ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        return (int64_t) (t / 10000ULL) - 11644473600000LL;
+    #else
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    #endif
+    }
+
+    /* CP56Time2a (UTC) : ms of the minute (2), minute (6 bits), hour (5),
+     * day of month (5) and day of week (3), month (4), year - 2000 (7). */
+    static void _i4_cp56(uint8_t* p, int64_t ms) {
+        time_t s = (time_t) (ms / 1000); struct tm g;
+    #ifdef _WIN32
+        gmtime_s(&g, &s);
+    #else
+        gmtime_r(&s, &g);
+    #endif
+        _i4_put16(p, (uint16_t) (g.tm_sec * 1000 + (int) (ms % 1000)));
+        p[2] = (uint8_t) g.tm_min; p[3] = (uint8_t) g.tm_hour;
+        p[4] = (uint8_t) (g.tm_mday | ((g.tm_wday == 0 ? 7 : g.tm_wday) << 5));
+        p[5] = (uint8_t) (g.tm_mon + 1); p[6] = (uint8_t) (g.tm_year - 100);
+    }
+    static int64_t _i4_days_from_civil(int y, int m, int d) {          /* days since 1970-01-01 */
+        y -= m <= 2; int64_t era = (y >= 0 ? y : y - 399) / 400; int64_t yoe = y - era * 400;
+        int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+    static int64_t _i4_from_cp56(const uint8_t* p) {
+        int msm = _i4_get16(p), mi = p[2] & 0x3F, h = p[3] & 0x1F, d = p[4] & 0x1F, mo = p[5] & 0x0F, y = 2000 + (p[6] & 0x7F);
+        if (d < 1 || mo < 1 || mo > 12) return 0;
+        return ((_i4_days_from_civil(y, mo, d) * 24 + h) * 60 + mi) * 60000 + msm;
+    }
+
+    /* ASDU types : the size of an information element (without its IOA). */
+    static int _i4_elem_size(int t) {
+        switch (t) {
+            case 1: case 3: return 1;                 /* single, double point (+ quality) */
+            case 5: return 2;                         /* step position + QDS */
+            case 7: return 5;                         /* bitstring 32 + QDS */
+            case 9: case 11: return 3;                /* normalized, scaled + QDS */
+            case 13: return 5;                        /* short float + QDS */
+            case 15: return 5;                        /* integrated total */
+            case 30: case 31: return 8; case 32: return 9; case 33: return 12;
+            case 34: case 35: return 10; case 36: return 12; case 37: return 12;
+            case 45: case 46: return 1;               /* single, double command */
+            case 48: case 49: return 3;               /* setpoint normalized, scaled + QOS */
+            case 50: return 5;                        /* setpoint float + QOS */
+            case 100: return 1;                       /* interrogation (QOI) */
+        }
+        return -1;
+    }
+
+    /* A monitored element : value, quality (QDS bits : OV 0x01, BL 0x10,
+     * SB 0x20, NT 0x40, IV 0x80), time (CP56 when tagged ; 0 otherwise). */
+    static int _i4_decode(int t, const uint8_t* e, double* v, int* q, int64_t* ts) {
+        *ts = 0;
+        int base = t >= 30 && t <= 37 ? (t == 30 ? 1 : t == 31 ? 3 : t == 32 ? 5 : t == 33 ? 7 : t == 34 ? 9 : t == 35 ? 11 : t == 36 ? 13 : 15) : t;
+        switch (base) {
+            case 1: *v = e[0] & 1; *q = e[0] & 0xF0; break;
+            case 3: *v = e[0] & 3; *q = e[0] & 0xF0; break;
+            case 5: { int x = e[0] & 0x7F; if (x & 0x40) x -= 128; *v = x; *q = e[1]; break; }
+            case 7: *v = (double) _i4_get32(e); *q = e[4]; break;
+            case 9: *v = (int16_t) _i4_get16(e) / 32768.0; *q = e[2]; break;
+            case 11: *v = (int16_t) _i4_get16(e); *q = e[2]; break;
+            case 13: { uint32_t u = _i4_get32(e); float f; memcpy(&f, &u, 4); *v = f; *q = e[4]; break; }
+            case 15: *v = (int32_t) _i4_get32(e); *q = (e[4] & 0x80) ? 0x80 : 0; break;
+            default: return 0;
+        }
+        if (t >= 30) *ts = _i4_from_cp56(e + _i4_elem_size(t) - 7);
+        return 1;
+    }
+
+    /* === The points received (a hash table by IOA) ===================== */
+
+    typedef struct { uint32_t ioa; int type; int used; int quality; double value; int64_t rx_ms; int64_t ts_ms; } i4_point_t;
+    #define I4_SLOTS 16384
+
+    static i4_point_t* _i4_slot(i4_point_t* t, uint32_t ioa, int create) {
+        uint32_t h = (ioa * 2654435761u) % I4_SLOTS;
+        for (int k = 0; k < I4_SLOTS; k++) {
+            i4_point_t* p = &t[(h + k) % I4_SLOTS];
+            if (p->used && p->ioa == ioa) return p;
+            if (!p->used) { if (!create) return 0; p->used = 1; p->ioa = ioa; p->quality = -1; return p; }
+        }
+        return 0;
+    }
+
+    /* === APCI : I, S and U frames ===================================== */
+
+    #define I4_STARTDT_ACT 0x07
+    #define I4_STARTDT_CON 0x0B
+    #define I4_TESTFR_ACT  0x43
+    #define I4_TESTFR_CON  0x83
+
+    /* One frame : 0x68, length, then the rest into b. 1 ok, 0 timeout, -1 closed, -3 malformed. */
+    static int _i4_read_frame(int fd, uint8_t* b, int* n, int64_t deadline) {
+        uint8_t h[2];
+        int r = _i4_recv_all(fd, h, 2, deadline);
+        if (r <= 0) return r;
+        if (h[0] != 0x68 || h[1] < 4) return -3;
+        r = _i4_recv_all(fd, b, h[1], deadline);
+        if (r <= 0) return r < 0 ? -1 : 0;
+        *n = h[1];
+        return 1;
+    }
+
+    static int _i4_send_u(int fd, uint8_t code) {
+        uint8_t f[6] = {0x68, 4, code, 0, 0, 0};
+        return _i4_send_all(fd, f, 6);
+    }
+    static int _i4_send_s(int fd, uint16_t vr) {
+        uint8_t f[6] = {0x68, 4, 1, 0, 0, 0};
+        _i4_put16(f + 4, (uint16_t) (vr << 1));
+        return _i4_send_all(fd, f, 6);
+    }
+    static int _i4_send_i(int fd, uint16_t* vs, uint16_t vr, const uint8_t* asdu, int alen) {
+        uint8_t f[260];
+        if (alen > 249) return 0;
+        f[0] = 0x68; f[1] = (uint8_t) (alen + 4);
+        _i4_put16(f + 2, (uint16_t) (*vs << 1)); _i4_put16(f + 4, (uint16_t) (vr << 1));
+        memcpy(f + 6, asdu, (size_t) alen);
+        *vs = (uint16_t) ((*vs + 1) & 0x7FFF);
+        return _i4_send_all(fd, f, alen + 6);
+    }
+
+    /* An ASDU of one object : type, COT (with the negative bit), CA, IOA, element. */
+    static int _i4_asdu(uint8_t* a, int type, int cot, int ca, uint32_t ioa, const uint8_t* e, int elen) {
+        a[0] = (uint8_t) type; a[1] = 1; a[2] = (uint8_t) cot; a[3] = 0;
+        _i4_put16(a + 4, (uint16_t) ca); _i4_put24(a + 6, ioa);
+        memcpy(a + 9, e, (size_t) elen);
+        return 9 + elen;
+    }
+
+    /* === Client (controlling station) ================================ */
+
+    #define I4_MAX_CONN 32
+
+    typedef struct {
+        char host[64]; int port; int ca; int timeout_ms;
+        int fd, up, stop;
+        uint16_t vs, vr; int unacked; int64_t last_rx, last_i, test_sent;
+        pthread_t th; pthread_mutex_t mu; pthread_cond_t cv;
+        i4_point_t* pts; int npts;
+        int gi_state; int gi_want; int64_t gi_count;     /* 1 asked, 2 confirmed, 3 terminated, -2 refused */
+        int cmd_wait; uint32_t cmd_ioa; int cmd_type; int cmd_result; int cmd_cot;
+        uint8_t out[16][256]; int outlen[16]; int nout;     /* I-frames to send, from the caller */
+        char err[256];
+    } i4_conn_t;
+
+    static i4_conn_t*      _i4_conns[I4_MAX_CONN];
+    static pthread_mutex_t _i4_conns_mu = PTHREAD_MUTEX_INITIALIZER;
+    static i4_conn_t* _i4_get(int64_t h) { return h >= 0 && h < I4_MAX_CONN ? _i4_conns[h] : 0; }
+
+    static const char* _i4_cot_text(int cot) {
+        switch (cot & 0x3F) {
+            case 44: return "unknown type";
+            case 45: return "unknown cause of transmission";
+            case 46: return "unknown common address";
+            case 47: return "unknown information object address";
+        }
+        return "refused";
+    }
+
+    /* An incoming I-frame's ASDU (the caller holds the lock). */
+    static void _i4_on_asdu(i4_conn_t* c, const uint8_t* a, int n) {
+        if (n < 6) return;
+        int type = a[0], sq = a[1] & 0x80, num = a[1] & 0x7F, cot = a[2] & 0x3F, neg = a[2] & 0x40;
+        int ca = _i4_get16(a + 4);
+        if (type == 100) {
+            if (cot == 7) { c->gi_state = neg ? -2 : 2; if (neg) snprintf(c->err, sizeof(c->err), "interrogation refused (%s)", _i4_cot_text(cot)); }
+            else if (cot == 10) c->gi_state = 3;
+            else if (cot >= 44) { c->gi_state = -2; snprintf(c->err, sizeof(c->err), "interrogation refused (%s)", _i4_cot_text(cot)); }
+            pthread_cond_broadcast(&c->cv);
+            return;
+        }
+        if (type >= 45 && type <= 50) {
+            if (n < 9) return;
+            uint32_t ioa = _i4_get24(a + 6);
+            if (c->cmd_wait && ioa == c->cmd_ioa && type == c->cmd_type && (cot == 7 || cot >= 44)) {
+                c->cmd_result = (neg || cot >= 44) ? -2 : 1; c->cmd_cot = cot; c->cmd_wait = 0;
+                pthread_cond_broadcast(&c->cv);
+            }
+            return;
+        }
+        if (c->ca >= 0 && ca != c->ca && ca != 0xFFFF) return;
+        int es = _i4_elem_size(type);
+        if (es <= 0 || type > 37) return;
+        int off = 6;
+        uint32_t ioa = 0;
+        int64_t now = _i4_wall_ms();
+        for (int i = 0; i < num; i++) {
+            if (!sq || i == 0) { if (off + 3 > n) return; ioa = _i4_get24(a + off); off += 3; }
+            else ioa++;
+            if (off + es > n) return;
+            double v = 0; int q = 0; int64_t ts = 0;
+            if (_i4_decode(type, a + off, &v, &q, &ts)) {
+                i4_point_t* p = _i4_slot(c->pts, ioa, 1);
+                if (p) {
+                    if (p->quality < 0) c->npts++;
+                    p->type = type; p->value = v; p->quality = q; p->rx_ms = now; p->ts_ms = ts ? ts : now;
+                    if (cot == 20) c->gi_count++;
+                }
+            }
+            off += es;
+        }
+    }
+
+    static void _i4_drop(i4_conn_t* c, const char* why) {
+        if (c->fd >= 0) { _i4_close(c->fd); c->fd = -1; }
+        if (why) snprintf(c->err, sizeof(c->err), "%s", why);
+        c->up = 0;
+        if (c->gi_state == 1 || c->gi_state == 2) c->gi_state = -2;
+        if (c->cmd_wait) { c->cmd_wait = 0; c->cmd_result = -1; }
+        pthread_cond_broadcast(&c->cv);
+    }
+
+    /* The connection's thread : connect, STARTDT, interrogation, keep it
+     * alive (TESTFR after 20 s of silence, S-frames after 8 I-frames or
+     * 1 s), reconnect after a loss. */
+    static void* _i4_thread(void* arg) {
+        i4_conn_t* c = (i4_conn_t*) arg;
+        uint8_t b[260];
+        for (;;) {
+            pthread_mutex_lock(&c->mu);
+            if (c->stop) { pthread_mutex_unlock(&c->mu); break; }
+            int fd = c->fd;
+            pthread_mutex_unlock(&c->mu);
+            if (fd < 0) {
+                int nfd = _i4_connect(c->host, c->port, c->timeout_ms);
+                pthread_mutex_lock(&c->mu);
+                if (nfd < 0) {
+                    snprintf(c->err, sizeof(c->err), "no answer from %s:%d", c->host, c->port);
+                    pthread_mutex_unlock(&c->mu);
+                    _i4_sleep_ms(1000);
+                    continue;
+                }
+                c->fd = nfd; c->vs = c->vr = 0; c->unacked = 0; c->up = 0; c->test_sent = 0;
+                c->last_rx = _i4_now_ms(); c->nout = 0;
+                _i4_send_u(nfd, I4_STARTDT_ACT);
+                pthread_mutex_unlock(&c->mu);
+                continue;
+            }
+            int p = _i4_poll(fd, 0, 100);
+            pthread_mutex_lock(&c->mu);
+            int64_t now = _i4_now_ms();
+            if (p > 0) {
+                int n = 0;
+                int r = _i4_read_frame(fd, b, &n, now + c->timeout_ms);
+                if (r <= 0) { _i4_drop(c, r == -3 ? "malformed frame" : "connection lost"); pthread_mutex_unlock(&c->mu); continue; }
+                c->last_rx = now; c->test_sent = 0;
+                if ((b[0] & 1) == 0) {                                   /* I-frame */
+                    c->vr = (uint16_t) ((c->vr + 1) & 0x7FFF); c->unacked++; c->last_i = now;
+                    _i4_on_asdu(c, b + 4, n - 4);
+                } else if ((b[0] & 3) == 3) {                            /* U-frame */
+                    if (b[0] == I4_STARTDT_CON) { c->up = 1; c->gi_want = 1; c->err[0] = 0; pthread_cond_broadcast(&c->cv); }
+                    else if (b[0] == I4_TESTFR_ACT) _i4_send_u(fd, I4_TESTFR_CON);
+                }
+            } else if (p < 0) { _i4_drop(c, "connection lost"); pthread_mutex_unlock(&c->mu); continue; }
+            if (c->unacked >= 8 || (c->unacked > 0 && now - c->last_i > 1000)) { _i4_send_s(fd, c->vr); c->unacked = 0; }
+            if (c->up && c->gi_want) {
+                uint8_t e[1] = {20}, a[16];
+                int al = _i4_asdu(a, 100, 6, c->ca < 0 ? 0xFFFF : c->ca, 0, e, 1);
+                c->gi_want = 0; c->gi_state = 1;
+                _i4_send_i(fd, &c->vs, c->vr, a, al); c->unacked = 0;
+            }
+            for (int i = 0; i < c->nout; i++) { _i4_send_i(fd, &c->vs, c->vr, c->out[i], c->outlen[i]); c->unacked = 0; }
+            c->nout = 0;
+            if (!c->test_sent && now - c->last_rx > 20000) { _i4_send_u(fd, I4_TESTFR_ACT); c->test_sent = now; }
+            if (c->test_sent && now - c->test_sent > 15000) _i4_drop(c, "no answer to TESTFR (t1)");
+            if (!c->up && now - c->last_rx > 15000) _i4_drop(c, "no STARTDT confirmation (t1)");
+            pthread_mutex_unlock(&c->mu);
+        }
+        return 0;
+    }
+
+    static int64_t _i4_open(const char* host, int64_t port, int64_t ca, int64_t timeout_ms) {
+        struct sockaddr_in a;
+        if (!_i4_addr(host, (int) port, &a) || port <= 0 || port > 65535 || ca > 65535) return -1;
+        i4_conn_t* c = (i4_conn_t*) calloc(1, sizeof(i4_conn_t));
+        if (!c) return -1;
+        c->pts = (i4_point_t*) calloc(I4_SLOTS, sizeof(i4_point_t));
+        if (!c->pts) { free(c); return -1; }
+        snprintf(c->host, sizeof(c->host), "%s", host && host[0] ? host : "127.0.0.1");
+        c->port = (int) port; c->ca = ca < 0 ? -1 : (int) ca; c->timeout_ms = timeout_ms > 0 ? (int) timeout_ms : 2000; c->fd = -1;
+        pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL);
+        int64_t h = -1;
+        pthread_mutex_lock(&_i4_conns_mu);
+        for (int i = 0; i < I4_MAX_CONN; i++) if (!_i4_conns[i]) { _i4_conns[i] = c; h = i; break; }
+        pthread_mutex_unlock(&_i4_conns_mu);
+        if (h < 0 || pthread_create(&c->th, NULL, _i4_thread, c) != 0) {
+            if (h >= 0) { pthread_mutex_lock(&_i4_conns_mu); _i4_conns[h] = 0; pthread_mutex_unlock(&_i4_conns_mu); }
+            free(c->pts); free(c); return -1;
+        }
+        return h;
+    }
+
+    static void _i4_close_handle(int64_t h) {
+        pthread_mutex_lock(&_i4_conns_mu);
+        i4_conn_t* c = _i4_get(h);
+        if (c) _i4_conns[h] = 0;
+        pthread_mutex_unlock(&_i4_conns_mu);
+        if (!c) return;
+        pthread_mutex_lock(&c->mu); c->stop = 1; pthread_mutex_unlock(&c->mu);
+        pthread_join(c->th, NULL);
+        if (c->fd >= 0) _i4_close(c->fd);
+        free(c->pts);
+        pthread_mutex_destroy(&c->mu); pthread_cond_destroy(&c->cv);
+        free(c);
+    }
+
+    /* Wait on the connection's condition until ms (monotonic). */
+    static void _i4_wait(i4_conn_t* c, int64_t until) {
+        int64_t left = until - _i4_now_ms();
+        if (left <= 0) return;
+        pthread_mutex_unlock(&c->mu);
+        _i4_sleep_ms(left > 20 ? 20 : (int) left);
+        pthread_mutex_lock(&c->mu);
+    }
+
+    /* Waits for the link (STARTDT confirmed) ; 1 up, 0 not within timeout_ms. */
+    static int _i4_wait_up(i4_conn_t* c, int64_t timeout_ms) {
+        int64_t until = _i4_now_ms() + timeout_ms;
+        while (!c->up && _i4_now_ms() < until) _i4_wait(c, until);
+        return c->up;
+    }
+
+    static int64_t _i4_interrogate(int64_t h, int64_t timeout_ms) {
+        i4_conn_t* c = _i4_get(h);
+        if (!c) return -4;
+        pthread_mutex_lock(&c->mu);
+        if (!_i4_wait_up(c, timeout_ms)) { pthread_mutex_unlock(&c->mu); return -1; }
+        c->gi_count = 0; c->gi_state = 0; c->gi_want = 1;
+        int64_t until = _i4_now_ms() + timeout_ms;
+        while (c->gi_state != 3 && c->gi_state != -2 && _i4_now_ms() < until) _i4_wait(c, until);
+        int64_t r = c->gi_state == 3 ? c->gi_count : c->gi_state == -2 ? -2 : -1;
+        if (r == -1) snprintf(c->err, sizeof(c->err), "interrogation not terminated within %lld ms", (long long) timeout_ms);
+        pthread_mutex_unlock(&c->mu);
+        return r;
+    }
+
+    /* A command (direct execute) : 1 confirmed, -2 refused, -1 no confirmation, -4 bad argument. */
+    static int64_t _i4_command(int64_t h, int64_t ioa, int64_t type, double value) {
+        i4_conn_t* c = _i4_get(h);
+        if (!c) return -4;
+        uint8_t e[8]; int el = 0;
+        switch (type) {
+            case 45: e[0] = value != 0 ? 1 : 0; el = 1; break;
+            case 46: e[0] = value != 0 ? 2 : 1; el = 1; break;
+            case 48: { double x = value * 32767.0; if (x > 32767) x = 32767; if (x < -32768) x = -32768; _i4_put16(e, (uint16_t) (int16_t) lround(x)); e[2] = 0; el = 3; break; }
+            case 49: { double x = value; if (x > 32767) x = 32767; if (x < -32768) x = -32768; _i4_put16(e, (uint16_t) (int16_t) lround(x)); e[2] = 0; el = 3; break; }
+            case 50: { float f = (float) value; uint32_t u; memcpy(&u, &f, 4); _i4_put32(e, u); e[4] = 0; el = 5; break; }
+            default: return -4;
+        }
+        if (ioa < 0 || ioa > 16777215) return -4;
+        pthread_mutex_lock(&c->mu);
+        if (!_i4_wait_up(c, c->timeout_ms)) { if (!c->err[0]) snprintf(c->err, sizeof(c->err), "link not started"); pthread_mutex_unlock(&c->mu); return -1; }
+        if (c->nout >= 16) { snprintf(c->err, sizeof(c->err), "too many commands at once"); pthread_mutex_unlock(&c->mu); return -1; }
+        c->outlen[c->nout] = _i4_asdu(c->out[c->nout], (int) type, 6, c->ca < 0 ? 0xFFFF : c->ca, (uint32_t) ioa, e, el);
+        c->nout++;
+        c->cmd_wait = 1; c->cmd_ioa = (uint32_t) ioa; c->cmd_type = (int) type; c->cmd_result = 0;
+        int64_t until = _i4_now_ms() + c->timeout_ms;
+        while (c->cmd_wait && _i4_now_ms() < until) _i4_wait(c, until);
+        int64_t r = c->cmd_wait ? -1 : c->cmd_result;
+        c->cmd_wait = 0;
+        if (r == -1) snprintf(c->err, sizeof(c->err), "no confirmation of the command within %d ms", c->timeout_ms);
+        else if (r == -2) snprintf(c->err, sizeof(c->err), "command refused by the station (%s)", c->cmd_cot >= 44 ? _i4_cot_text(c->cmd_cot) : "negative confirmation");
+        else c->err[0] = 0;
+        pthread_mutex_unlock(&c->mu);
+        return r;
+    }
+
+    /* A point's field under the lock : 0 value, 1 quality, 2 type, 3 age ms, 4 time ms. */
+    static double _i4_field(int64_t h, int64_t ioa, int f) {
+        i4_conn_t* c = _i4_get(h);
+        if (!c) return f == 1 ? -1 : 0;
+        double r = f == 1 ? -1 : 0;
+        pthread_mutex_lock(&c->mu);
+        i4_point_t* p = _i4_slot(c->pts, (uint32_t) ioa, 0);
+        if (p && p->quality >= 0) {
+            if (f == 0) r = p->value; else if (f == 1) r = c->up ? p->quality : (p->quality | 0x40); else if (f == 2) r = p->type;
+            else if (f == 3) r = (double) (_i4_wall_ms() - p->rx_ms); else r = (double) p->ts_ms;
+        }
+        pthread_mutex_unlock(&c->mu);
+        return r;
+    }
+
+    /* Every point received, as JSON [{"ioa","type","value","quality"}] (the browse). */
+    static code_string _i4_points(int64_t h) {
+        i4_conn_t* c = _i4_get(h);
+        if (!c) return _i4_text("[]");
+        pthread_mutex_lock(&c->mu);
+        size_t cap = 64 + (size_t) c->npts * 96, o = 0;
+        char* out = (char*) GC_MALLOC_ATOMIC(cap);
+        o += (size_t) snprintf(out, cap, "[");
+        int first = 1;
+        for (int i = 0; i < I4_SLOTS && o + 100 < cap; i++) {
+            i4_point_t* p = &c->pts[i];
+            if (!p->used || p->quality < 0) continue;
+            char v[40]; if (isfinite(p->value)) snprintf(v, sizeof(v), "%.9g", p->value); else snprintf(v, sizeof(v), "null");
+            o += (size_t) snprintf(out + o, cap - o, "%s{\"ioa\":%u,\"type\":%d,\"value\":%s,\"quality\":%d}", first ? "" : ",", p->ioa, p->type, v, p->quality);
+            first = 0;
+        }
+        snprintf(out + o, cap - o, "]");
+        pthread_mutex_unlock(&c->mu);
+        return (code_string) out;
+    }
+
+    /* === Server (controlled station simulator, one per process) ========= */
+
+    typedef struct { uint32_t ioa; int type; double value; int quality; int command; double cmd_value; int cmd_count; } i4s_point_t;
+    #define I4S_MAX 4096
+    #define I4S_CONNS 16
+    static i4s_point_t     _i4s_pts[I4S_MAX];
+    static int             _i4s_n = 0;
+    static int             _i4s_ca = 1;
+    static int             _i4s_listen = -1;
+    static int64_t         _i4s_cmds = 0;
+    static pthread_mutex_t _i4s_mu = PTHREAD_MUTEX_INITIALIZER;
+    static char            _i4s_err[200];
+    typedef struct { int fd; int started; uint16_t vs, vr; int unacked; } i4s_conn_t;
+    static i4s_conn_t      _i4s_conns[I4S_CONNS];
+
+    static i4s_point_t* _i4s_find(uint32_t ioa) {
+        for (int i = 0; i < _i4s_n; i++) if (_i4s_pts[i].ioa == ioa) return &_i4s_pts[i];
+        return 0;
+    }
+
+    /* A monitored point's element (with its time tag if the type has one). */
+    static int _i4s_elem(const i4s_point_t* p, uint8_t* e) {
+        int t = p->type, base = t;
+        if (t >= 30 && t <= 37) { static const int b[] = {1, 3, 5, 7, 9, 11, 13, 15}; base = b[t - 30]; }
+        int q = p->quality & 0xF1;
+        switch (base) {
+            case 1: e[0] = (uint8_t) ((p->value != 0 ? 1 : 0) | (q & 0xF0)); break;
+            case 3: e[0] = (uint8_t) (((int) p->value & 3) | (q & 0xF0)); break;
+            case 5: e[0] = (uint8_t) ((int) p->value & 0x7F); e[1] = (uint8_t) q; break;
+            case 7: _i4_put32(e, (uint32_t) p->value); e[4] = (uint8_t) q; break;
+            case 9: { double x = p->value * 32768.0; if (x > 32767) x = 32767; if (x < -32768) x = -32768; _i4_put16(e, (uint16_t) (int16_t) lround(x)); e[2] = (uint8_t) q; break; }
+            case 11: _i4_put16(e, (uint16_t) (int16_t) lround(p->value)); e[2] = (uint8_t) q; break;
+            case 13: { float f = (float) p->value; uint32_t u; memcpy(&u, &f, 4); _i4_put32(e, u); e[4] = (uint8_t) q; break; }
+            case 15: _i4_put32(e, (uint32_t) (int32_t) lround(p->value)); e[4] = (uint8_t) (q & 0x80); break;
+            default: return 0;
+        }
+        int es = _i4_elem_size(t);
+        if (t >= 30) _i4_cp56(e + es - 7, _i4_wall_ms());
+        return es;
+    }
+
+    static void _i4s_send_point(i4s_conn_t* s, const i4s_point_t* p, int cot) {
+        uint8_t e[16], a[32];
+        int el = _i4s_elem(p, e);
+        if (el <= 0) return;
+        int al = _i4_asdu(a, p->type, cot, _i4s_ca, p->ioa, e, el);
+        _i4_send_i(s->fd, &s->vs, s->vr, a, al);
+    }
+
+    static void _i4s_reply(i4s_conn_t* s, const uint8_t* a, int n) {
+        if (n < 10) return;
+        int type = a[0], cot = a[2] & 0x3F, ca = _i4_get16(a + 4);
+        uint32_t ioa = _i4_get24(a + 6);
+        uint8_t r[64];
+        memcpy(r, a, (size_t) (n < 64 ? n : 64));
+        int rl = n < 64 ? n : 64;
+        if (ca != _i4s_ca && ca != 0xFFFF) { r[2] = 46 | 0x40; _i4_send_i(s->fd, &s->vs, s->vr, r, rl); return; }
+        if (type == 100 && cot == 6) {
+            r[2] = 7; _i4_send_i(s->fd, &s->vs, s->vr, r, rl);
+            for (int i = 0; i < _i4s_n; i++) if (!_i4s_pts[i].command) _i4s_send_point(s, &_i4s_pts[i], 20);
+            r[2] = 10; _i4_send_i(s->fd, &s->vs, s->vr, r, rl);
+            return;
+        }
+        if ((type == 103 || type == 101) && cot == 6) {
+            /* Clock synchronization (the station keeps its own clock) and
+             * counter interrogation (counters go with the general one) : confirmed. */
+            r[2] = 7; _i4_send_i(s->fd, &s->vs, s->vr, r, rl);
+            if (type == 101) { r[2] = 10; _i4_send_i(s->fd, &s->vs, s->vr, r, rl); }
+            return;
+        }
+        if (type >= 45 && type <= 50 && cot == 6) {
+            i4s_point_t* p = _i4s_find(ioa);
+            if (!p || !p->command) { r[2] = 47 | 0x40; _i4_send_i(s->fd, &s->vs, s->vr, r, rl); return; }
+            if (p->type != type) { r[2] = 7 | 0x40; _i4_send_i(s->fd, &s->vs, s->vr, r, rl); return; }
+            const uint8_t* e = a + 9; double v = 0;
+            if (type == 45) v = e[0] & 1;
+            else if (type == 46) v = (e[0] & 3) == 2 ? 1 : 0;
+            else if (type == 48) v = (int16_t) _i4_get16(e) / 32767.0;
+            else if (type == 49) v = (int16_t) _i4_get16(e);
+            else { uint32_t u = _i4_get32(e); float f; memcpy(&f, &u, 4); v = f; }
+            p->cmd_value = v; p->cmd_count++; _i4s_cmds++;
+            r[2] = 7; _i4_send_i(s->fd, &s->vs, s->vr, r, rl);
+            r[2] = 10; _i4_send_i(s->fd, &s->vs, s->vr, r, rl);
+            return;
+        }
+        r[2] = (uint8_t) ((type <= 37 ? 45 : 44) | 0x40);
+        _i4_send_i(s->fd, &s->vs, s->vr, r, rl);
+    }
+
+    static void* _i4s_conn_thread(void* arg) {
+        i4s_conn_t* s = (i4s_conn_t*) arg;
+        uint8_t b[260];
+        for (;;) {
+            int n = 0;
+            int r = _i4_read_frame(s->fd, b, &n, _i4_now_ms() + 3600000);
+            if (r <= 0) break;
+            pthread_mutex_lock(&_i4s_mu);
+            if ((b[0] & 1) == 0) {
+                /* Replies and spontaneous changes are sent under the same lock. */
+                s->vr = (uint16_t) ((s->vr + 1) & 0x7FFF);
+                if (s->started) _i4s_reply(s, b + 4, n - 4);
+                _i4_send_s(s->fd, s->vr);
+            } else if ((b[0] & 3) == 3) {
+                if (b[0] == I4_STARTDT_ACT) { s->started = 1; _i4_send_u(s->fd, I4_STARTDT_CON); }
+                else if (b[0] == 0x13) { s->started = 0; _i4_send_u(s->fd, 0x23); }
+                else if (b[0] == I4_TESTFR_ACT) _i4_send_u(s->fd, I4_TESTFR_CON);
+            }
+            pthread_mutex_unlock(&_i4s_mu);
+        }
+        pthread_mutex_lock(&_i4s_mu);
+        _i4_close(s->fd); s->fd = -1; s->started = 0;
+        pthread_mutex_unlock(&_i4s_mu);
+        return 0;
+    }
+
+    static void* _i4s_accept_thread(void* arg) {
+        (void) arg;
+        for (;;) {
+            int c = _i4_accept(_i4s_listen);
+            if (c < 0) continue;
+            _i4_nodelay(c);
+            pthread_mutex_lock(&_i4s_mu);
+            i4s_conn_t* s = 0;
+            for (int i = 0; i < I4S_CONNS; i++) if (_i4s_conns[i].fd < 0) { s = &_i4s_conns[i]; break; }
+            if (s) { memset(s, 0, sizeof(*s)); s->fd = c; }
+            pthread_mutex_unlock(&_i4s_mu);
+            if (!s) { _i4_close(c); continue; }
+            pthread_t th;
+            if (pthread_create(&th, NULL, _i4s_conn_thread, s) != 0) { _i4_close(c); s->fd = -1; continue; }
+            pthread_detach(th);
+        }
+        return 0;
+    }
+
+    static int _i4s_start(const char* host, int64_t port, int64_t ca) {
+        if (_i4s_listen >= 0) { snprintf(_i4s_err, sizeof(_i4s_err), "already started"); return 0; }
+        struct sockaddr_in a;
+        if (!_i4_addr(host, (int) port, &a) || ca < 1 || ca > 65534) { snprintf(_i4s_err, sizeof(_i4s_err), "host must be an IPv4 address, common address 1 to 65534"); return 0; }
+        int fd = _i4_socket();
+        if (fd < 0 || _i4_bind_listen(fd, &a) != 0) { if (fd >= 0) _i4_close(fd); snprintf(_i4s_err, sizeof(_i4s_err), "cannot listen on %s:%lld", host, (long long) port); return 0; }
+        for (int i = 0; i < I4S_CONNS; i++) _i4s_conns[i].fd = -1;
+        _i4s_listen = fd; _i4s_ca = (int) ca;
+        pthread_t th;
+        if (pthread_create(&th, NULL, _i4s_accept_thread, NULL) != 0) { _i4_close(fd); _i4s_listen = -1; return 0; }
+        pthread_detach(th);
+        _i4s_err[0] = 0;
+        return 1;
+    }
+
+    /* Sets a monitored point (created on first use) ; a change is sent
+     * spontaneously (COT 3) to every started connection. */
+    static void _i4s_set(int64_t ioa, int64_t type, double value, int64_t quality) {
+        if (_i4_elem_size((int) type) <= 0 || type > 37) return;
+        pthread_mutex_lock(&_i4s_mu);
+        i4s_point_t* p = _i4s_find((uint32_t) ioa);
+        if (!p && _i4s_n < I4S_MAX) { p = &_i4s_pts[_i4s_n++]; memset(p, 0, sizeof(*p)); p->ioa = (uint32_t) ioa; p->value = value - 1; }
+        if (p && !p->command) {
+            int changed = p->value != value || p->quality != (int) quality || p->type != (int) type;
+            p->type = (int) type; p->value = value; p->quality = (int) quality;
+            if (changed) for (int i = 0; i < I4S_CONNS; i++) if (_i4s_conns[i].fd >= 0 && _i4s_conns[i].started) _i4s_send_point(&_i4s_conns[i], p, 3);
+        }
+        pthread_mutex_unlock(&_i4s_mu);
+    }
+}
+
+public class Iec104 {
+
+    // ── Client (controlling station) ─────────────────────────────
+
+    // A link to a controlled station : IPv4 address, port (2404), its
+    // common address (ASDU address ; -1 : any), timeout of a confirmation
+    // in ms. A thread keeps the link : STARTDT, general interrogation,
+    // TESTFR after 20 s of silence, acknowledgements, reconnection. -1 for
+    // a bad address or 32 links open.
+    public static int Connect(host: string, port: int, ca: int, timeoutMs: int) {
+        var h: int = -1
+        @c { h = _i4_open((const char*) host, port, ca, timeoutMs); }
+        return h
+    }
+
+    public static void Close(h: int) {
+        @c { _i4_close_handle(h); }
+    }
+
+    // The link is started (STARTDT confirmed).
+    public static bool IsUp(h: int) {
+        var ok: bool = false
+        @c { i4_conn_t* c = _i4_get(h); if (c) { pthread_mutex_lock(&c->mu); ok = c->up != 0; pthread_mutex_unlock(&c->mu); } }
+        return ok
+    }
+
+    public static string LastError(h: int) {
+        var s: string = ""
+        @c { i4_conn_t* c = _i4_get(h); if (c) { pthread_mutex_lock(&c->mu); s = _i4_text(c->err); pthread_mutex_unlock(&c->mu); } else s = _i4_text("no such handle"); }
+        return s
+    }
+
+    // A general interrogation, waited for : the count of points it brought,
+    // or < 0 (-1 no termination in time, -2 refused).
+    public static int Interrogate(h: int, timeoutMs: int) {
+        var n: int = 0
+        @c { n = _i4_interrogate(h, timeoutMs); }
+        return n
+    }
+
+    // The latest value of a point (interrogation or spontaneous).
+    public static float Value(h: int, ioa: int) {
+        var v: float = 0.0
+        @c { v = _i4_field(h, ioa, 0); }
+        return v
+    }
+
+    // Its quality : -1 never received ; else QDS bits (0 good ; IV 128
+    // invalid, NT 64 not topical — also set while the link is down —, SB 32
+    // substituted, BL 16 blocked, OV 1 overflow).
+    public static int Quality(h: int, ioa: int) {
+        var q: int = -1
+        @c { q = (int64_t) _i4_field(h, ioa, 1); }
+        return q
+    }
+
+    // Its ASDU type (1 single point, 3 double point, 9 / 11 / 13 measured
+    // normalized / scaled / float, 15 integrated total ; 30-37 the same with
+    // a time tag).
+    public static int Type(h: int, ioa: int) {
+        var t: int = 0
+        @c { t = (int64_t) _i4_field(h, ioa, 2); }
+        return t
+    }
+
+    // Milliseconds since it was last received.
+    public static int Age(h: int, ioa: int) {
+        var a: int = 0
+        @c { a = (int64_t) _i4_field(h, ioa, 3); }
+        return a
+    }
+
+    // Its time (Unix ms, UTC) : the station's time tag, or its arrival.
+    public static int Time(h: int, ioa: int) {
+        var t: int = 0
+        @c { t = (int64_t) _i4_field(h, ioa, 4); }
+        return t
+    }
+
+    // Every point received, as JSON [{ioa, type, value, quality}].
+    public static string Points(h: int) {
+        var s: string = ""
+        @c { s = _i4_points(h); }
+        return s
+    }
+
+    // A command, direct execute, its confirmation awaited : type 45 single
+    // (0 / 1), 46 double (0 off / 1 on), 48 setpoint normalized (-1..1), 49
+    // scaled (integer), 50 float. 1 confirmed, -2 refused by the station
+    // (LastError says why), -1 no confirmation in time, -4 bad argument.
+    public static int Command(h: int, ioa: int, type: int, value: float) {
+        var n: int = 0
+        @c { n = _i4_command(h, ioa, type, value); }
+        return n
+    }
+
+    // ── Server (controlled station simulator, one per process) ────
+
+    public static bool ServerStart(host: string, port: int, ca: int) {
+        var ok: bool = false
+        @c { ok = _i4s_start((const char*) host, port, ca) != 0; }
+        return ok
+    }
+
+    public static string ServerLastError() {
+        var s: string = ""
+        @c { s = _i4_text(_i4s_err); }
+        return s
+    }
+
+    // A monitored point (created on first use) : type 1-15 or 30-37, value,
+    // quality (QDS bits) ; a change goes out spontaneously.
+    public static void ServerSet(ioa: int, type: int, value: float, quality: int) {
+        @c { _i4s_set(ioa, type, value, quality); }
+    }
+
+    // A command point the station accepts (type 45, 46, 48, 49, 50) ; any
+    // other command is refused (unknown address, or wrong type).
+    public static void ServerAddCommand(ioa: int, type: int) {
+        @c {
+            pthread_mutex_lock(&_i4s_mu);
+            if (!_i4s_find((uint32_t) ioa) && _i4s_n < I4S_MAX && type >= 45 && type <= 50) {
+                i4s_point_t* p = &_i4s_pts[_i4s_n++]; memset(p, 0, sizeof(*p));
+                p->ioa = (uint32_t) ioa; p->type = (int) type; p->command = 1;
+            }
+            pthread_mutex_unlock(&_i4s_mu);
+        }
+    }
+
+    // The last value commanded on a command point.
+    public static float ServerGet(ioa: int) {
+        var v: float = 0.0
+        @c { pthread_mutex_lock(&_i4s_mu); i4s_point_t* p = _i4s_find((uint32_t) ioa); if (p) v = p->command ? p->cmd_value : p->value; pthread_mutex_unlock(&_i4s_mu); }
+        return v
+    }
+
+    // Commands executed so far.
+    public static int ServerCommandCount() {
+        var n: int = 0
+        @c { pthread_mutex_lock(&_i4s_mu); n = _i4s_cmds; pthread_mutex_unlock(&_i4s_mu); }
+        return n
+    }
+}

@@ -1,0 +1,48 @@
+# Package manifest — amalgame-iec104
+#
+# IEC 60870-5-104 for Amalgame : a client (controlling station : link kept
+# by a thread, general interrogation, spontaneous changes with quality and
+# time tags, confirmed commands) and a controlled station simulator for
+# tests and demos.
+#
+# Written for Kairos (SCADA) but has no Kairos dependency.
+# Pure C over BSD sockets / Winsock, no lib60870.
+
+[package]
+name              = "amalgame-iec104"
+version           = "0.1.0"
+license           = "Apache-2.0"
+description       = "IEC 60870-5-104 client (controlling station) and station simulator for Amalgame — Linux, macOS, Windows."
+authors           = ["Bastien Mouget"]
+required-amalgame = ">=0.8.52"
+schema-version    = 1
+
+[stdlib]
+class     = "Iec104"
+header    = "runtime/Amalgame_Iec104.h"
+namespace = "Amalgame.Iec104"
+facade    = "facade.am"
+
+# pthread for the link threads, m for lround.
+# Winsock is loaded at runtime on Windows (see facade.am).
+libs      = ["pthread", "m"]
+
+[stdlib.functions]
+Connect            = { returns = "i64" }
+Close              = { returns = "void" }
+IsUp               = { returns = "code_bool" }
+LastError          = { returns = "code_string" }
+Interrogate        = { returns = "i64" }
+Value              = { returns = "double" }
+Quality            = { returns = "i64" }
+Type               = { returns = "i64" }
+Age                = { returns = "i64" }
+Time               = { returns = "i64" }
+Points             = { returns = "code_string" }
+Command            = { returns = "i64" }
+ServerStart        = { returns = "code_bool" }
+ServerLastError    = { returns = "code_string" }
+ServerSet          = { returns = "void" }
+ServerAddCommand   = { returns = "void" }
+ServerGet          = { returns = "double" }
+ServerCommandCount = { returns = "i64" }
